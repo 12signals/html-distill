@@ -16,6 +16,7 @@ export {
   removeDocumentHeadArtifacts,
   removeHiddenNodes,
   removeCookieConsentBanners,
+  removePublisherUtilityWidgets,
   removeSerializedStrippedTags,
   removeJsonCodeBlocks,
   detectHeroFromAttributesAndStyles,

@@ -81,6 +81,49 @@ describe('cleanHtml', () => {
     });
   });
 
+  describe('publisher utility widget removal', () => {
+    it.each([
+      'sharedaddy',
+      'sd-sharing-enabled',
+      'sd-social-icon-text',
+      'share-widget',
+      'share-widget__content',
+      'jp-relatedposts-i2',
+      'jp-related-posts',
+      'related-posts',
+      'td_block_related_posts',
+      'post-navigation',
+      'wp-block-post-navigation-link',
+    ])('removes the structural marker %s', async (className) => {
+      const html = `<main><p>Real content</p><div class="${className}">Utility content</div></main>`;
+      const cleaned = await cleanHtml(html);
+      expect(cleaned).toContain('Real content');
+      expect(cleaned).not.toContain('Utility content');
+    });
+
+    it('keeps ordinary headings named Share and Related', async () => {
+      const html = '<article><h2>Share</h2><p>Ownership discussion.</p><h2>Related</h2><p>Domain relationships.</p></article>';
+      const cleaned = await cleanHtml(html);
+      expect(cleaned).toContain('<h2>Share</h2>');
+      expect(cleaned).toContain('Ownership discussion.');
+      expect(cleaned).toContain('<h2>Related</h2>');
+      expect(cleaned).toContain('Domain relationships.');
+    });
+
+    it('keeps semantic labels without a structural utility marker', async () => {
+      const html = '<main><nav aria-label="Related"><a href="/docs">Related documentation</a></nav></main>';
+      const cleaned = await cleanHtml(html);
+      expect(cleaned).toContain('Related documentation');
+    });
+
+    it('keeps unrelated classes containing similar words', async () => {
+      const html = '<main><section class="shared-responsibility"><h2>Shared responsibility</h2></section><div class="related-products">Related products</div></main>';
+      const cleaned = await cleanHtml(html);
+      expect(cleaned).toContain('Shared responsibility');
+      expect(cleaned).toContain('Related products');
+    });
+  });
+
   describe('kicker demotion (ALL-CAPS h1 before h2.hero)', () => {
     it('demotes ALL-CAPS h1 to div.kicker when followed by h2.hero', async () => {
       const html = '<main><h1><strong>RECRUITING SOFTWARE VON SOFTGARDEN</strong></h1><h2 class="wp-block-heading has-xxx-large-font-size">Schneller finden. Besser einstellen.</h2></main>';

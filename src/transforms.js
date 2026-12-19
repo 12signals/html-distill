@@ -232,6 +232,39 @@ export function removeCookieConsentBanners() {
 }
 
 /**
+ * Remove publisher utility widgets by structural markers. This covers social
+ * sharing controls, related-post recommendations, and previous/next article
+ * navigation. Matching uses element classes and semantic attributes only;
+ * visible heading text never influences removal.
+ *
+ * Run BEFORE sanitize, while original classes and aria attributes still exist.
+ * @returns {() => (tree: any) => void}
+ */
+export function removePublisherUtilityWidgets() {
+  const CLASS_PATTERN = /^(?:sharedaddy|sd-sharing-enabled|sd-social(?:-.+)?|share-widget(?:__.+)?|jp-relatedposts(?:-.+)?|jp-related-posts(?:-.+)?|related-posts(?:-.+)?|td_block_related_posts|post-navigation(?:-.+)?|wp-block-post-navigation-link(?:-.+)?)$/i;
+
+  const isUtilityWidget = (node) => {
+    if (node.type !== 'element') return false;
+    const classes = toClassList(node.properties || {}).map((value) => String(value));
+    return classes.some((value) => CLASS_PATTERN.test(value));
+  };
+
+  return () => {
+    const walk = (node) => {
+      if (!node || !Array.isArray(node.children)) return;
+      const next = [];
+      for (const child of node.children) {
+        if (isUtilityWidget(child)) continue;
+        if (child && child.children) walk(child);
+        next.push(child);
+      }
+      node.children = next;
+    };
+    return (tree) => walk(tree);
+  };
+}
+
+/**
  * Remove `<div data-original-tag="...">` nodes that anti-bot proxies (e.g.
  * Firecrawl Cloud) leave behind after serializing stripped tags like iframe/
  * script/style into divs (and flattening cross-origin iframe DOM into them).

@@ -9,6 +9,7 @@ import {
   removeDocumentHeadArtifacts,
   removeHiddenNodes,
   removeCookieConsentBanners,
+  removePublisherUtilityWidgets,
   removeSerializedStrippedTags,
   removeJsonCodeBlocks,
   detectHeroFromAttributesAndStyles,
@@ -39,7 +40,8 @@ import {
  *
  * Pipeline order (the pre/post-sanitize split matters):
  *   pre-sanitize:  removeHiddenNodes → removeCookieConsentBanners →
- *                  removeSerializedStrippedTags → removeJsonCodeBlocks →
+ *                  removePublisherUtilityWidgets → removeSerializedStrippedTags →
+ *                  removeJsonCodeBlocks →
  *                  detectHeroFromAttributesAndStyles
  *   sanitize:      rehype-sanitize
  *   post-sanitize: normalizeHeadingBreaks → flattenHeadingLists →
@@ -64,6 +66,7 @@ export async function cleanHtml(inputHtml, options = {}) {
   processor
     .use(removeHiddenNodes())
     .use(removeCookieConsentBanners())
+    .use(removePublisherUtilityWidgets())
     .use(removeSerializedStrippedTags(schema.strip))
     .use(removeJsonCodeBlocks())
     .use(detectHeroFromAttributesAndStyles(policy))
