@@ -487,6 +487,124 @@ describe('cleanHtml', () => {
     });
   });
 
+  describe('email profile', () => {
+    it('returns an unstyled fragment with email semantics and no webpage heuristics', async () => {
+      const html = [
+        '<main class="newsletter" style="color:red">',
+        '<div id="onetrust-banner-sdk">Mail consent article</div>',
+        '<p><code>const x = 1</code> <u>underlined</u> <s>old</s> H<sub>2</sub>O x<sup>2</sup></p>',
+        '</main>',
+      ].join('');
+      const cleaned = await cleanHtml(html, { profile: 'email' });
+
+      expect(cleaned).not.toContain('<!doctype');
+      expect(cleaned).not.toContain('<html');
+      expect(cleaned).not.toContain('<body');
+      expect(cleaned).not.toContain('style=');
+      expect(cleaned).not.toContain('class=');
+      expect(cleaned).toContain('Mail consent article');
+      expect(cleaned).toContain('<code>const x = 1</code>');
+      expect(cleaned).toContain('<u>underlined</u>');
+      expect(cleaned).toContain('<s>old</s>');
+      expect(cleaned).toContain('H<sub>2</sub>O');
+      expect(cleaned).toContain('x<sup>2</sup>');
+    });
+
+    it('removes preheaders and explicitly hidden email content', async () => {
+      const html = [
+        '<div class="preheader">Preheader copy</div>',
+        '<div style="display:none!important">Display hidden</div>',
+        '<div style="mso-hide:all">Outlook hidden</div>',
+        '<div style="max-height:0;overflow:hidden">Clipped preview</div>',
+        '<p aria-hidden="true">ARIA hidden</p>',
+        '<p hidden>Attribute hidden</p>',
+        '<p>Visible message</p>',
+      ].join('');
+      const cleaned = await cleanHtml(html, { profile: 'email' });
+
+      expect(cleaned).toBe('<p>Visible message</p>');
+    });
+
+    it('converts explicit and unambiguous one-column layout tables to blocks', async () => {
+      const html = [
+        '<table role="presentation"><tr><td>Explicit layout</td><td>Second block</td></tr></table>',
+        '<table><tbody><tr><td>One-column layout</td></tr></tbody></table>',
+      ].join('');
+      const cleaned = await cleanHtml(html, { profile: 'email' });
+
+      expect(cleaned).not.toMatch(/<\/?(?:table|tbody|tr|td)\b/);
+      expect(cleaned).toContain('<div>');
+      expect(cleaned).toContain('Explicit layout');
+      expect(cleaned).toContain('Second block');
+      expect(cleaned).toContain('One-column layout');
+    });
+
+    it('preserves data-table structure and semantics', async () => {
+      const html = [
+        '<table style="border:1px solid">',
+        '<caption>Invoice totals</caption>',
+        '<colgroup><col span="2" style="width:50%"></colgroup>',
+        '<thead><tr><th scope="col">Item</th><th scope="col">Count</th></tr></thead>',
+        '<tbody><tr><td headers="item" rowspan="2">Seats</td><td>4</td></tr></tbody>',
+        '</table>',
+      ].join('');
+      const cleaned = await cleanHtml(html, { profile: 'email' });
+
+      expect(cleaned).toContain('<table data-table-kind="records">');
+      expect(cleaned).toContain('<caption>Invoice totals</caption>');
+      expect(cleaned).toContain('<col span="2" />');
+      expect(cleaned).toContain('<th scope="col">Item</th>');
+      expect(cleaned).toContain('<td headers="item" rowspan="2">Seats</td>');
+      expect(cleaned).not.toContain('style=');
+    });
+
+    it('keeps link queries, link metadata, and supported relative image sources', async () => {
+      const html = [
+        '<a href="https://example.test/open?utm_source=mail&amp;token=a%2Bb" target="_blank" rel="noopener noreferrer">Open</a>',
+        '<img src="api/attachment?id=7&amp;part=2" loading="lazy" alt="Attachment">',
+        '<img src="api/remote-image?url=https%3A%2F%2Fcdn.test%2Fa.png%3Fx%3D1" loading="eager" alt="Remote">',
+      ].join('');
+      const cleaned = await cleanHtml(html, { profile: 'email' });
+
+      expect(cleaned).toContain('utm_source=mail');
+      expect(cleaned).toContain('token=a%2Bb');
+      expect(cleaned).toContain('target="_blank"');
+      expect(cleaned).toContain('rel="noopener noreferrer"');
+      expect(cleaned).toContain('src="api/attachment?id=7&#x26;part=2"');
+      expect(cleaned).toContain('loading="lazy"');
+      expect(cleaned).toContain('src="api/remote-image?url=https%3A%2F%2Fcdn.test%2Fa.png%3Fx%3D1"');
+      expect(cleaned).toContain('loading="eager"');
+    });
+
+    it('removes unsafe URL schemes and empty decoration', async () => {
+      const html = [
+        '<div><span>&nbsp;&#x200b;</span></div>',
+        '<a href="javascript:alert(1)">Unsafe link text</a>',
+        '<img src="data:text/html,bad" alt="">',
+        '<p>Kept</p>',
+      ].join('');
+      const cleaned = await cleanHtml(html, { profile: 'email' });
+
+      expect(cleaned).not.toContain('javascript:');
+      expect(cleaned).not.toContain('data:text');
+      expect(cleaned).not.toContain('<img');
+      expect(cleaned).not.toContain('<span');
+      expect(cleaned).toContain('<a>Unsafe link text</a>');
+      expect(cleaned).toContain('<p>Kept</p>');
+    });
+
+    it('keeps the existing default profile behavior unchanged', async () => {
+      const html = '<main><a href="https://example.test/x?utm_source=news&page=2">Pricing</a></main>';
+      const implicit = await cleanHtml(html);
+      const explicit = await cleanHtml(html, { profile: 'default' });
+
+      expect(explicit).toBe(implicit);
+      expect(implicit).toContain('<!doctype html>');
+      expect(implicit).not.toContain('utm_source');
+      expect(implicit).toContain('page=2');
+    });
+  });
+
   describe('options', () => {
     it('honors a custom linkParams allowlist', async () => {
       const html = '<main><a href="https://acme.com/x?ref=abc&page=2">Link</a></main>';

@@ -118,6 +118,21 @@ export const defaultLinkParams = [
  */
 export const defaultStrippedTags = ['script', 'style', 'iframe', 'noscript'];
 
+const contentTagNames = [
+  'html', 'head', 'body',
+  'article', 'section', 'header', 'footer', 'nav', 'main', 'aside',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'span', 'div',
+  'strong', 'em', 'b', 'i', 'u', 's', 'small', 'sup', 'sub', 'br', 'hr',
+  'ul', 'ol', 'li', 'dl', 'dt', 'dd',
+  'a', 'img', 'figure', 'figcaption',
+  'pre', 'code', 'kbd', 'samp',
+  'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
+  'blockquote', 'cite',
+  'time',
+];
+
+const safeUrlProtocols = ['http', 'https', 'mailto', 'tel'];
+
 /**
  * Build the rehype-sanitize schema. Keeps a content-oriented tag allowlist
  * and the `className` attribute (needed for the semantic hints), on top of
@@ -129,18 +144,7 @@ export const defaultStrippedTags = ['script', 'style', 'iframe', 'noscript'];
 export function buildSanitizeSchema(overrides = {}) {
   return {
     ...defaultSchema,
-    tagNames: [
-      'html', 'head', 'body',
-      'article', 'section', 'header', 'footer', 'nav', 'main', 'aside',
-      'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'span', 'div',
-      'strong', 'em', 'b', 'i', 'u', 's', 'small', 'sup', 'sub', 'br', 'hr',
-      'ul', 'ol', 'li', 'dl', 'dt', 'dd',
-      'a', 'img', 'figure', 'figcaption',
-      'pre', 'code', 'kbd', 'samp',
-      'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
-      'blockquote', 'cite',
-      'time',
-    ],
+    tagNames: [...contentTagNames],
     attributes: {
       a: ['href', 'title', 'className'],
       img: ['alt', 'className'],
@@ -150,11 +154,43 @@ export function buildSanitizeSchema(overrides = {}) {
       time: ['dateTime', 'className'],
       '*': ['className'],
     },
-    protocols: { href: ['http', 'https', 'mailto', 'tel'] },
+    protocols: { href: [...safeUrlProtocols] },
     clobberPrefix: 'data-',
     strip: [...defaultStrippedTags],
     ...overrides,
   };
+}
+
+/**
+ * Build the sanitize schema for trusted, already security-cleaned email HTML.
+ * Styling attributes and classes are intentionally omitted, while email link,
+ * image, and data-table semantics are retained. Protocol filtering remains a
+ * defense-in-depth boundary.
+ *
+ * @param {Object} [overrides] - Shallow-merged onto the email schema.
+ * @returns {Object} sanitize schema
+ */
+export function buildEmailSanitizeSchema(overrides = {}) {
+  return buildSanitizeSchema({
+    tagNames: [...contentTagNames, 'caption', 'colgroup', 'col'],
+    attributes: {
+      a: ['href', 'title', 'target', 'rel'],
+      img: ['src', 'alt', 'title', 'loading', 'width', 'height', 'dataMaxWidth', 'dataWidthPercent'],
+      table: ['dataTableKind'],
+      div: [['dataTableKind', 'actions']],
+      th: ['scope', 'headers', 'colSpan', 'rowSpan', 'abbr'],
+      td: ['headers', 'colSpan', 'rowSpan'],
+      colgroup: ['span'],
+      col: ['span'],
+      time: ['dateTime'],
+      '*': [],
+    },
+    protocols: {
+      href: [...safeUrlProtocols],
+      src: ['http', 'https'],
+    },
+    ...overrides,
+  });
 }
 
 /** Default sanitize schema instance. */

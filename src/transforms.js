@@ -28,6 +28,39 @@ function toClassList(props) {
   return [];
 }
 
+/**
+ * Remove matching descendants without duplicating mutation-safe traversal.
+ * A removed node's entire subtree is removed.
+ *
+ * @param {any} node
+ * @param {(node: any) => boolean} shouldRemove
+ */
+function removeNodes(node, shouldRemove) {
+  if (!node || !Array.isArray(node.children)) return;
+  const next = [];
+  for (const child of node.children) {
+    if (shouldRemove(child)) continue;
+    removeNodes(child, shouldRemove);
+    next.push(child);
+  }
+  node.children = next;
+}
+
+/**
+ * Visit elements after their descendants so nested structures are classified
+ * before an ancestor can rewrite them.
+ *
+ * @param {any} node
+ * @param {(node: any) => void} visitor
+ */
+function visitElementsPostOrder(node, visitor) {
+  if (!node || !Array.isArray(node.children)) return;
+  for (const child of node.children) {
+    visitElementsPostOrder(child, visitor);
+    if (child?.type === 'element') visitor(child);
+  }
+}
+
 const BREAKPOINT_VARIANT = /^(?:max-)?(?:sm|md|lg|xl|2xl)$/;
 
 /**
@@ -107,18 +140,396 @@ export function removeHiddenNodes() {
       return shouldRemove && !hasScreenReaderClass;
     };
 
-    const walk = (node) => {
-      if (!node || !Array.isArray(node.children)) return;
-      const next = [];
-      for (const child of node.children) {
-        if (shouldSkip(child)) continue;
-        if (child && child.children) walk(child);
-        next.push(child);
-      }
-      node.children = next;
+    return (tree) => removeNodes(tree, shouldSkip);
+  };
+}
+
+/**
+ * Remove email preheaders and subtrees that are explicitly hidden by email
+ * markup or inline CSS. Unlike the web profile, email has no responsive-page
+ * visibility heuristics: these checks target author-declared hidden content.
+ *
+ * Run BEFORE sanitize, while class, id, aria, and style attributes exist.
+ * @returns {() => (tree: any) => void}
+ */
+export function removeEmailHiddenNodes() {
+  return () => {
+    const shouldSkip = (node) => {
+      if (!node || node.type !== 'element') return false;
+      const props = node.properties || {};
+      const labels = [
+        props.id,
+        ...toClassList(props),
+      ].filter(Boolean).map((value) => String(value).toLowerCase());
+      const isPreheader = labels.some((label) =>
+        /(?:^|[-_\s])(?:pre-?header|preview[-_]?text)(?:$|[-_\s])/.test(label));
+      const ariaHidden = props.ariaHidden === true ||
+        String(props.ariaHidden || '').toLowerCase() === 'true';
+      const style = typeof props.style === 'string' ? props.style.toLowerCase() : '';
+      const hasHiddenStyle =
+        /(?:^|;)\s*display\s*:\s*none\s*(?:!important\s*)?(?:;|$)/.test(style) ||
+        /(?:^|;)\s*visibility\s*:\s*hidden\s*(?:!important\s*)?(?:;|$)/.test(style) ||
+        /(?:^|;)\s*mso-hide\s*:\s*all\s*(?:!important\s*)?(?:;|$)/.test(style) ||
+        /(?:^|;)\s*opacity\s*:\s*0(?:\.0*)?\s*(?:!important\s*)?(?:;|$)/.test(style) ||
+        (
+          /(?:^|;)\s*max-height\s*:\s*0(?:[a-z%]+)?\s*(?:!important\s*)?(?:;|$)/.test(style) &&
+          /(?:^|;)\s*overflow\s*:\s*hidden\s*(?:!important\s*)?(?:;|$)/.test(style)
+        );
+
+      return 'hidden' in props || ariaHidden || isPreheader || hasHiddenStyle;
     };
 
-    return (tree) => walk(tree);
+    return (tree) => removeNodes(tree, shouldSkip);
+  };
+}
+
+const CSS_NON_NEGATIVE_NUMBER = /^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+
+/**
+ * Read the effective inline declaration for each image dimension property.
+ * Inline `!important` follows CSS precedence; equally important declarations
+ * use the last value.
+ *
+ * @param {unknown} style
+ * @returns {Record<string, {value: string, important: boolean}>}
+ */
+function emailImageStyleDeclarations(style) {
+  const declarations = {};
+  if (typeof style !== 'string') return declarations;
+  for (const segment of style.replace(/\/\*[\s\S]*?\*\//g, '').split(';')) {
+    const match = /^\s*(width|height|max-width)\s*:\s*(.*?)\s*$/i.exec(segment);
+    if (!match) continue;
+    const property = match[1].toLowerCase();
+    const importantMatch = /^(.*?)\s*!important\s*$/i.exec(match[2]);
+    const important = Boolean(importantMatch);
+    const value = (importantMatch?.[1] ?? match[2]).trim();
+    if (declarations[property]?.important && !important) continue;
+    declarations[property] = { value, important };
+  }
+  return declarations;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {number | undefined}
+ */
+function parseHtmlPixelDimension(value) {
+  const source = String(value ?? '').trim();
+  if (!/^\d+$/.test(source)) return undefined;
+  const number = Number(source);
+  return Number.isSafeInteger(number) ? number : undefined;
+}
+
+/**
+ * @param {string} value
+ * @param {'px'|'%'} unit
+ * @param {boolean} whole
+ * @returns {number | undefined}
+ */
+function parseCssDimension(value, unit, whole = false) {
+  const source = value.trim();
+  if (!source.toLowerCase().endsWith(unit)) return undefined;
+  const numericSource = source.slice(0, -unit.length).trim();
+  if (!CSS_NON_NEGATIVE_NUMBER.test(numericSource)) return undefined;
+  const number = Number(numericSource);
+  if (!Number.isFinite(number) || number < 0 || number > Number.MAX_SAFE_INTEGER) return undefined;
+  if (whole && !Number.isInteger(number)) return undefined;
+  return number;
+}
+
+/** @param {any} image */
+function normalizeEmailImage(image) {
+  const props = image.properties || (image.properties = {});
+  const htmlWidth = parseHtmlPixelDimension(props.width);
+  const htmlHeight = parseHtmlPixelDimension(props.height);
+  const declarations = emailImageStyleDeclarations(props.style);
+
+  delete props.width;
+  delete props.height;
+  delete props.style;
+  for (const name of Object.keys(props)) {
+    if (name.startsWith('data')) delete props[name];
+  }
+
+  if (declarations.width) {
+    const width = parseCssDimension(declarations.width.value, 'px', true);
+    const percent = parseCssDimension(declarations.width.value, '%');
+    if (width !== undefined) props.width = width;
+    if (percent !== undefined && percent >= 1 && percent <= 100) {
+      props.dataWidthPercent = percent;
+    }
+  } else if (htmlWidth !== undefined) {
+    props.width = htmlWidth;
+  }
+
+  if (declarations.height) {
+    const height = parseCssDimension(declarations.height.value, 'px', true);
+    if (height !== undefined) props.height = height;
+  } else if (htmlHeight !== undefined) {
+    props.height = htmlHeight;
+  }
+
+  if (declarations['max-width']) {
+    const maxWidth = parseCssDimension(declarations['max-width'].value, 'px');
+    if (maxWidth !== undefined) props.dataMaxWidth = maxWidth;
+  }
+}
+
+/**
+ * Standardize trusted image sizing hints and remove obvious tracking pixels.
+ * A CSS declaration overrides the matching HTML attribute even when its value
+ * is `auto`, percentage-based, or unsupported. Run BEFORE table classification
+ * so a removed 1x1 image cannot turn a layout row into an icon strip.
+ *
+ * @returns {() => (tree: any) => void}
+ */
+export function normalizeEmailImageDimensions() {
+  return () => (tree) => removeNodes(tree, (node) => {
+    if (node?.type !== 'element' || node.tagName !== 'img') return false;
+    normalizeEmailImage(node);
+    return node.properties.width === 1 && node.properties.height === 1;
+  });
+}
+
+const TABLE_STRUCTURE_TAGS = new Set([
+  'caption', 'colgroup', 'col', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
+]);
+
+/**
+ * Visit the structural descendants belonging to one table. Nested tables form
+ * a separate classification boundary.
+ *
+ * @param {any} table
+ * @param {(node: any) => void} visitor
+ */
+function visitOwnTableStructure(table, visitor) {
+  const visit = (node) => {
+    for (const child of node.children || []) {
+      if (child?.type !== 'element' || child.tagName === 'table') continue;
+      visitor(child);
+      visit(child);
+    }
+  };
+  visit(table);
+}
+
+/** @param {any} row */
+function occupiedCells(row) {
+  return row.children.filter((child) =>
+    (child.tagName === 'td' || child.tagName === 'th') && hasEmailContent(child));
+}
+
+/** A strip of linked icons may itself sit in a row beside a linked logo.
+ * @param {any} row */
+function isIconStrip(row) {
+  const cells = occupiedCells(row);
+  return cells.length >= 2 && cells.every((cell) => {
+    if (textContent(cell).replace(ZERO_WIDTH_DECORATION, '').trim()) return false;
+    let linkedImage = false;
+    visitOwnTableStructure(cell, (node) => {
+      if (node.tagName === 'a' && node.properties?.href && hasEmailContent(node)) linkedImage = true;
+    });
+    return linkedImage;
+  });
+}
+
+/**
+ * Count occupied cells, not spacer columns. Never remove individual cells
+ * from a retained table: empty values and spans carry positional information.
+ * @param {any} table
+ * @returns {'layout'|'simple'|'records'}
+ */
+function emailTableKind(table) {
+  const role = String(table.properties?.role || '').toLowerCase();
+  if (role === 'presentation' || role === 'none') return 'layout';
+  const rows = [];
+  let hasHeader = false;
+  let hasImage = false;
+  let hasHeading = false;
+  visitOwnTableStructure(table, (node) => {
+    if (node.tagName === 'thead' || node.properties?.scope === 'col') hasHeader = true;
+    if (node.tagName === 'img') hasImage = true;
+    if (/^h[1-6]$/.test(node.tagName)) hasHeading = true;
+    if (node.tagName !== 'tr') return;
+    const cells = occupiedCells(node);
+    if (cells.length === 0) return;
+    if (cells.length > 1 && cells.every((cell) => cell.tagName === 'th')) hasHeader = true;
+    rows.push(cells.map((cell) => textContent(cell).trim()));
+  });
+
+  if (rows.every((row) => row.length <= 1)) return 'layout';
+  if (hasHeader && rows.length > 1) return 'records';
+  if (['table', 'grid', 'treegrid'].includes(role)) return 'simple';
+
+  // Compare the same column across rows, so isolated numbers in newsletter
+  // copy do not count as a series of prices, dates or quantities.
+  const regular = rows.length >= 3 && rows.every((row) => row.length === rows[0].length);
+  const values = regular && rows[0].some((_, index) => rows.every((row) =>
+    /^(?:[€$£]|[A-Z]{3}\s+)?\s*[-+]?\d[\d.,:/\s-]*(?:[%€$£]|[A-Z]{3})?$/u.test(row[index])));
+  if (values) return 'records';
+  if (hasHeading || rows.some((row) => row.some((value) => value.length > 140))) return 'layout';
+  if (hasImage && (rows.length === 1 || rows.every((row) => row.some((value) => !value)))) return 'layout';
+  return regular && rows[0].length >= 3 ? 'records' : 'simple';
+}
+
+/**
+ * Convert layout tables into block containers. Retain the original cells
+ * for simple key/value pairs and flag records for optional row separators.
+ *
+ * Run BEFORE sanitize so `role="presentation"` remains observable.
+ * @returns {() => (tree: any) => void}
+ */
+export function convertEmailLayoutTables() {
+  return () => (tree) => {
+    visitElementsPostOrder(tree, (node) => {
+      if (node.tagName !== 'table') return;
+      const kind = emailTableKind(node);
+      if (kind !== 'layout') {
+        node.properties = kind === 'records' ? { dataTableKind: kind } : {};
+        return;
+      }
+      node.tagName = 'div';
+      node.properties = {};
+      visitOwnTableStructure(node, (descendant) => {
+        if (!TABLE_STRUCTURE_TAGS.has(descendant.tagName)) return;
+        const icons = descendant.tagName === 'tr' && isIconStrip(descendant);
+        descendant.tagName = 'div';
+        descendant.properties = icons ? { dataTableKind: 'actions' } : {};
+      });
+    });
+  };
+}
+
+const SOCIAL_NETWORK = /(?:^|[^a-z0-9])(facebook|instagram|linkedin|youtube|twitter|whatsapp|mastodon|bluesky|pinterest|tiktok|threads|telegram|xing|reddit|x)(?=$|[^a-z0-9])/i;
+const SOCIAL_HEADING = /^(?:follow (?:us|me)(?: on(?: social media)?)?|folg(?:e|t)? (?:uns|mir)(?: auf(?: social media)?)?|folgen sie uns(?: auf)?|share(?: this(?: post| article| newsletter)?)?(?: on)?|(?:diesen (?:beitrag|artikel|newsletter) )?teilen(?: auf)?|social media)\s*[:!]?$/i;
+const SHARE_URL = /^https?:\/\/(?:www\.)?(?:facebook\.com\/(?:sharer|dialog\/share)|linkedin\.com\/(?:sharing\/share-offsite|shareArticle)|(?:x|twitter)\.com\/intent\/tweet|(?:api\.)?whatsapp\.com\/send|t\.me\/share\/url|bsky\.app\/intent\/compose|reddit\.com\/submit|pinterest\.com\/pin\/create)(?:[/?#.]|$)/i;
+
+/** @param {any} anchor @param {string | null} previous */
+function socialAction(anchor, previous) {
+  const href = anchor.properties?.href || '';
+  if (!/^https?:\/\//i.test(href) || /\/(?:messaging|notifications|mynetwork|unsubscribe|contact)(?:[/?#]|$)/i.test(href)) return null;
+  if (SHARE_URL.test(href)) return 'share';
+  const label = textContent(anchor).trim();
+  // Substack renders the same compact controls with and without captions.
+  // Require a small icon as well as a matching host, never just a link label.
+  if (/^https?:\/\/(?:[\w-]+\.)*substack\.com\//i.test(href) && /^(?:like|comment|share|restack)?$/i.test(label)) {
+    let control = null;
+    visitOwnTableStructure(anchor, (node) => {
+      if (node.tagName !== 'img' || !(node.properties.width > 0 && node.properties.width <= 24)) return;
+      const src = String(node.properties.src || '');
+      if (!/icon/i.test(src)) return;
+      const action = src.match(/heart|like|comment|share|restack/i)?.[0]?.toLowerCase();
+      if (action) control = `substack:${action}`;
+      else if (!label && previous === 'substack:restack' && /arrow/i.test(src)) control = 'substack:more';
+    });
+    if (control) return control;
+  }
+  if (/\/(?:posts|watch|status|reel|feed|p)(?:[/?#]|$)/i.test(href)) return null;
+  if (label && !/^(?:(?:share on|teilen auf|auf|follow us on) )?[a-z]+(?: teilen)?$/i.test(label)) return null;
+  if (label) {
+    const platform = label.match(SOCIAL_NETWORK)?.[1]?.toLowerCase();
+    if (!platform) return null;
+    // A linked caption following its matching icon can have a different tracking URL.
+    if (platform !== previous && !/share|teilen|follow/i.test(label)) {
+      try {
+        if (new URL(href).hostname.match(SOCIAL_NETWORK)?.[1]?.toLowerCase() !== platform) return null;
+      } catch { return null; }
+    }
+    return platform;
+  }
+  let network = null;
+  visitOwnTableStructure(anchor, (node) => {
+    if (node.tagName !== 'img') return;
+    const { src, alt, title, width, height } = node.properties;
+    if (width > 128 || height > 128) return;
+    let path = String(src || '');
+    try { path = decodeURIComponent(path); } catch { /* malformed URL */ }
+    const filename = path.split('/').pop()?.split(/[?#]/)[0] || '';
+    network = `${alt || ''} ${title || ''} ${filename || ''}`.match(SOCIAL_NETWORK)?.[1]?.toLowerCase() || null;
+  });
+  return network;
+}
+
+/** Remove only contiguous social actions, even across nested layout cells.
+ * Prose, unknown links and functional images terminate a run. Data tables
+ * and code are opaque. Preserve standalone links and adjacent legal text.
+ * @returns {() => (tree: any) => void}
+ */
+export function removeEmailSocialBlocks() {
+  return () => (tree) => {
+    const discarded = new Set();
+    let run = [];
+    const flush = () => {
+      const actions = run.filter(item => item.action);
+      if (actions.length >= 2 && (new Set(actions.map(item => item.action)).size > 1 ||
+          actions.every(item => item.action === 'share'))) {
+        for (const { node } of run) discarded.add(node);
+      }
+      run = [];
+    };
+    const visit = (node) => {
+      if (node.tagName === 'a') {
+        const action = socialAction(node, run.findLast(item => item.action)?.action || null);
+        if (action) run.push({ node, action });
+        else flush();
+      } else if (node.type === 'text') {
+        const label = node.value.replace(ZERO_WIDTH_DECORATION, '').trim();
+        if (SOCIAL_HEADING.test(label) || /^folgen sie (?:uns )?@[\w.-]{1,32}[:!]?$/i.test(label)) {
+          flush();
+          run.push({ node });
+        } else if (/^[|·•\s]*$/.test(label)) run.push({ node });
+        else flush();
+      } else if (['br', 'hr'].includes(node.tagName)) run.push({ node });
+      else if (['img', 'pre', 'code', 'table', 'blockquote'].includes(node.tagName)) flush();
+      else for (const child of node.children || []) visit(child);
+    };
+    visit(tree);
+    flush();
+    if (discarded.size) {
+      removeNodes(tree, node => discarded.has(node));
+      removeNodes(tree, node => (HEADING_TAGS.has(node.tagName) || ['strong', 'b', 'li', 'ul', 'ol'].includes(node.tagName)) && !hasEmailContent(node));
+    }
+  };
+}
+
+const EMPTY_DECORATIVE_TAGS = new Set(['div', 'span', 'p', 'img']);
+const ZERO_WIDTH_DECORATION = /(?:\u200b|\u200c|\u200d|\u2060|\ufeff)/g;
+
+/** @param {any} node @returns {boolean} */
+function hasEmailContent(node) {
+  if (node?.type === 'text') {
+    return Boolean((node.value || '').replace(ZERO_WIDTH_DECORATION, '').trim());
+  }
+  if (node?.type !== 'element') return false;
+  if (node.tagName === 'img') return Boolean(node.properties?.src);
+  if (node.tagName === 'hr') return true;
+  return (node.children || []).some(hasEmailContent);
+}
+
+/**
+ * Remove empty styling wrappers, zero-width-space decoration, and images whose
+ * source was rejected by the sanitizer.
+ *
+ * Run AFTER sanitize.
+ * @returns {() => (tree: any) => void}
+ */
+export function removeEmptyEmailDecorations() {
+  return () => (tree) => {
+    // Unwrap styling spans rather than dropping spaces between words.
+    visitElementsPostOrder(tree, (node) => {
+      if (node.tagName === 'span' && !hasEmailContent(node) &&
+          node.children.some((child) => child.type === 'text' && /[ \t]/.test(child.value))) {
+        node.type = 'text';
+        node.value = ' ';
+        delete node.tagName;
+        delete node.properties;
+        delete node.children;
+      }
+    });
+    removeNodes(tree, (node) =>
+      node?.type === 'element' &&
+      EMPTY_DECORATIVE_TAGS.has(node.tagName) &&
+      !hasEmailContent(node));
   };
 }
 

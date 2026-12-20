@@ -62,6 +62,7 @@ const clean = await cleanHtml(rawHtml);
 
 | option | type | default | |
 |--------|------|---------|--|
+| `profile` | `'default' \| 'email'` | `'default'` | Use email-safe fragment cleaning without webpage heuristics. |
 | `policy` | `object` | `defaultPolicy` | Which classes to keep and how hero/kicker hints are detected. |
 | `linkParams` | `string[]` | `defaultLinkParams` | Query params kept on `<a href>`. |
 | `removeHeadArtifacts` | `boolean` | `true` | Drop document-head elements (`title`/`meta`) that fragment-parsing leaves in the body. |
@@ -74,6 +75,18 @@ await cleanHtml(rawHtml, {
   policy: { ...defaultPolicy, allowedClassNames: [...defaultPolicy.allowedClassNames, 'newsletter'] },
   linkParams: ['page', 'q', 'ref'],
 });
+```
+
+The email profile returns an HTML fragment. It removes styling, preheaders and
+hidden content; converts presentation/layout tables to blocks; preserves data
+tables, semantic inline markup, link metadata and image references; and keeps
+all safe URL query parameters.
+Image dimensions are retained only as whole-pixel `width`/`height` values;
+percentage CSS widths become `data-width-percent`, pixel CSS max-widths become
+`data-max-width`, and obvious 1x1 tracking images are removed.
+
+```js
+const emailFragment = await cleanHtml(sanitizedEmailHtml, { profile: 'email' });
 ```
 
 ### Composable transforms
