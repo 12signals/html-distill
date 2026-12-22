@@ -30,6 +30,7 @@ export {
   flattenHeadingLists,
   demoteOverlongHeadings,
   filterClassNames,
+  emailRoleForAttributes,
   stripLinkTrackingParams,
   unwrapRedundantDivs,
   demoteKickerHeadings,

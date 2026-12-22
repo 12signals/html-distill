@@ -1,6 +1,6 @@
 import { unified } from 'unified';
 import rehypeParse from 'rehype-parse';
-import { defaultPolicy, defaultLinkParams, defaultStrippedTags } from './policy.js';
+import { defaultPolicy, defaultLinkParams, defaultStrippedTags, emailClassRules } from './policy.js';
 
 /**
  * Every transform in this file is a unified/rehype plugin factory: calling it
@@ -22,10 +22,52 @@ export function textContent(node) {
 }
 
 function toClassList(props) {
-  const raw = props?.className;
+  const raw = props?.className ?? props?.class;
   if (Array.isArray(raw)) return raw;
   if (typeof raw === 'string') return raw.split(/\s+/g);
   return [];
+}
+
+/** Shared alias resolution for website classes and email attribute hints. */
+function matchClass(value, rules) {
+  const lower = String(value).trim().toLowerCase();
+  for (const [canonical, patterns] of rules) {
+    if (patterns.some(pattern => pattern.test(lower))) return canonical;
+  }
+}
+
+const mailAliases = Object.entries(emailClassRules);
+
+/** Works with HTML parser attributes and rehype properties. Never copy raw names into the UI.
+ * @param {Record<string, any>} props
+ * @returns {string | undefined}
+ */
+export function emailRoleForAttributes(props) {
+  const hints = [...toClassList(props), props.id, props.dataTestid, props['data-testid'],
+    props.dataRole, props['data-role'], props.ariaLabel, props['aria-label']];
+  const roles = new Set();
+  for (const hint of hints) {
+    if (typeof hint !== 'string' || !hint || hint.length > 128) continue;
+    const token = hint.replace(/([a-z])([A-Z])/g, '$1-$2').replace(/[_\s]+/g, '-');
+    const role = matchClass(token, mailAliases);
+    if (role) roles.add(role);
+  }
+  if (roles.size === 1) return roles.values().next().value;
+  if (roles.size > 1) {
+    const actions = [...roles].filter(role => ['subscribe', 'unsubscribe', 'webversion'].includes(role));
+    if (actions.length === 1) return actions[0];
+  }
+}
+
+/** Harvest class and ID signals before structural transforms strip attributes. */
+export function collectEmailRoles() {
+  return () => tree => visitElementsPostOrder(tree, node => {
+    const props = node.properties;
+    const role = emailRoleForAttributes(props);
+    if (role) props.dataMailRole = role;
+    delete props.className;
+    delete props.id;
+  });
 }
 
 /**
@@ -157,12 +199,8 @@ export function removeEmailHiddenNodes() {
     const shouldSkip = (node) => {
       if (!node || node.type !== 'element') return false;
       const props = node.properties || {};
-      const labels = [
-        props.id,
-        ...toClassList(props),
-      ].filter(Boolean).map((value) => String(value).toLowerCase());
-      const isPreheader = labels.some((label) =>
-        /(?:^|[-_\s])(?:pre-?header|preview[-_]?text)(?:$|[-_\s])/.test(label));
+      const isPreheader = props.dataMailRole === 'preheader' ||
+        (!props.dataMailRole && emailRoleForAttributes(props) === 'preheader');
       const ariaHidden = props.ariaHidden === true ||
         String(props.ariaHidden || '').toLowerCase() === 'true';
       const style = typeof props.style === 'string' ? props.style.toLowerCase() : '';
@@ -248,7 +286,7 @@ function normalizeEmailImage(image) {
   delete props.height;
   delete props.style;
   for (const name of Object.keys(props)) {
-    if (name.startsWith('data')) delete props[name];
+    if (name.startsWith('data') && name !== 'dataMailRole') delete props[name];
   }
 
   if (declarations.width) {
@@ -385,16 +423,18 @@ export function convertEmailLayoutTables() {
       if (node.tagName !== 'table') return;
       const kind = emailTableKind(node);
       if (kind !== 'layout') {
-        node.properties = kind === 'records' ? { dataTableKind: kind } : {};
+        delete node.properties.dataTableKind;
+        if (kind === 'records') node.properties.dataTableKind = kind;
         return;
       }
       node.tagName = 'div';
-      node.properties = {};
+      delete node.properties.dataTableKind;
       visitOwnTableStructure(node, (descendant) => {
         if (!TABLE_STRUCTURE_TAGS.has(descendant.tagName)) return;
         const icons = descendant.tagName === 'tr' && isIconStrip(descendant);
         descendant.tagName = 'div';
-        descendant.properties = icons ? { dataTableKind: 'actions' } : {};
+        delete descendant.properties.dataTableKind;
+        if (icons) descendant.properties.dataTableKind = 'actions';
       });
     });
   };
@@ -489,6 +529,100 @@ export function removeEmailSocialBlocks() {
       removeNodes(tree, node => discarded.has(node));
       removeNodes(tree, node => (HEADING_TAGS.has(node.tagName) || ['strong', 'b', 'li', 'ul', 'ol'].includes(node.tagName)) && !hasEmailContent(node));
     }
+  };
+}
+
+const WEB_LABEL = /^(?:(?:(?:diese[nr]? |den )?(?:e-mail|mail|newsletter) )?(?:online|im (?:web)?browser|im web)(?: (?:anzeigen|ansehen|lesen|öffnen|anschauen|aufrufen|betrachten))?|(?:zur )?(?:(?:web|online|browser)[ -]?(?:version|ansicht|ausgabe)|webseiten?(?:an)?sicht)(?: (?:anzeigen|öffnen))?|(?:view|open|read|see)(?: (?:this |the )?(?:e-?mail|newsletter|message|issue))? (?:online|in (?:your |a |the )?(?:web )?browser)|(?:view )?(?:web|online) version)[.!›»→]*$/i;
+const WEB_HINT = /^(?:(?:wird |sollte |wenn |falls )?(?:diese[rn]? |der |die )?(?:e-?mail|mail|newsletter) (?:wird )?nicht (?:richtig|korrekt|vollständig) (?:angezeigt|dargestellt)(?: werden| wird)?|(?:probleme bei der darstellung|darstellungsprobleme)|(?:having )?trouble (?:viewing|reading)(?: this (?:email|message))?|can['’]t (?:see|read|view) this (?:email|message))[?.:,! ]*/i;
+
+const SUBSCRIBE = /^(?:(?:(?:jetzt|hier|kostenlos|kostenfrei|gratis) )*(?:(?:den |diesen )?newsletter )?(?:(?:kostenlos|kostenfrei|gratis) )?abonnieren|subscribe(?: now| here| for free| to (?:this |our |the )?newsletter)?)$/i;
+const UNSUBSCRIBE = /^(?:(?:(?:hier |jetzt )?(?:(?:diesen |den |vom |vom aktuellen )?newsletter[ -])?(?:abbestellen|abmelden|austragen)|newsletter[ -]?abmeldung)|unsubscribe(?: here| from (?:this |our |the )?(?:newsletter|list|emails?))?)$/i;
+const OPT_OUT = /^(?:(?:wenn|falls) sie (?:diesen newsletter|diese e-mails?) nicht mehr erhalten (?:möchten|wollen),? (?:klicken sie hier|bitte hier klicken)|(?:sie )?möchten (?:sie )?diesen newsletter nicht mehr erhalten\? ?(?:newsletter )?(?:abmelden|abbestellen)|(?:click here to unsubscribe|to unsubscribe,? click here))[.!]?$/i;
+
+/** Extract only explicit actions. Keep the sender's URL verbatim, including signed queries.
+ * @param {import('./clean.js').CleanOptions} options
+ * @returns {() => (tree: any) => void}
+ */
+export function extractEmailActions({ onWebVersion, onSubscription }) {
+  return () => (tree) => {
+    const drop = new Set();
+    const normalize = value => value.replace(ZERO_WIDTH_DECORATION, '').replace(/\s+/g, ' ').trim();
+    let first;
+    const actions = new Map();
+    const visit = (node, block, roleHint = null) => {
+      if (['blockquote', 'code', 'pre'].includes(node.tagName)) return;
+      const role = node.properties?.dataMailRole;
+      if (['subscribe', 'unsubscribe', 'webversion'].includes(role)) roleHint = node;
+      if (['div', 'p', 'td', 'li', 'section', 'footer', 'header'].includes(node.tagName)) block = node;
+      if (node.tagName !== 'a') {
+        for (const child of node.children || []) visit(child, block, roleHint);
+        return;
+      }
+      const href = node.properties?.href;
+      if (!/^https?:\/\//i.test(href)) return;
+      try {
+        const url = new URL(href);
+        if (url.username || url.password) return;
+      } catch { return; }
+      const label = normalize(textContent(node)) || normalize(node.properties.title || '');
+      const caption = label.replace(/^[+›»→\s]+|[.!›»→\s]+$/g, '');
+      const namedSignup = /^[+›»→]\s*[\p{L}\p{N}_.-]{2,40} abonnieren$/iu.test(label);
+      let kind = SUBSCRIBE.test(caption) || namedSignup ? 'subscribe' : UNSUBSCRIBE.test(caption) ? 'unsubscribe' : null;
+      const direct = WEB_LABEL.test(label) && !/^online[.!›»→]*$/i.test(label);
+      const click = /^(?:dann )?(?:bitte )?(?:klicken sie |click )?(?:hier|here)(?: klicken)?[.!]?$/i;
+      const generic = !!label && click.test(label);
+      // A generic “Link” is only a browser action in a dedicated web-edition notice.
+      const issueLink = /^link[.!]?$/i.test(label);
+      const hint = roleHint && (generic || issueLink) && !hasOtherContent(roleHint, node)
+        ? roleHint.properties.dataMailRole : undefined;
+      if (!kind && !direct && !generic && !issueLink && !WEB_HINT.test(label) && !OPT_OUT.test(label)) return;
+      const line = normalize(textContent(block));
+      const action = line.replace(WEB_HINT, '');
+      const webHint = (WEB_HINT.test(line) && (WEB_LABEL.test(action) || click.test(action))) ||
+        (issueLink && /^(?:read|view) this (?:issue|edition|newsletter|email) as a web ?page[.:]?\s*link[.!]?$/i.test(line) && !hasOtherContent(block, node));
+      const optOut = OPT_OUT.test(line) && !hasOtherContent(block, node);
+      if (!webHint && !optOut && (hint === 'subscribe' || hint === 'unsubscribe')) kind = hint;
+      if (onSubscription && (kind || optOut)) {
+        const type = kind || 'unsubscribe';
+        // Each action has one button. Keep other destinations in the message.
+        if (actions.has(type) && actions.get(type) !== href) return;
+        actions.set(type, href);
+      } else if (onWebVersion && (direct || webHint || (!optOut && hint === 'webversion'))) {
+        first ??= href;
+      } else return;
+      const notice = webHint || optOut;
+      drop.add(node);
+      // Do not discard other links, banners or editorial content in a shared wrapper.
+      if (notice && !hasOtherContent(block, node)) {
+        for (const child of block.children) drop.add(child);
+      }
+    };
+    const hasOtherContent = (node, link) => node !== link &&
+      (['img', 'a', 'table'].includes(node.tagName) || node.children?.some(child => hasOtherContent(child, link)));
+    visit(tree, tree);
+    if (!drop.size) return;
+    // Some HTML fragments retain a short provider title before the first block.
+    const title = tree.children[0];
+    if (first && title?.type === 'text' && /^(?:[\w.-]{1,32} )?online view$/i.test(normalize(title.value))) drop.add(title);
+    const prune = node => {
+      if (!node.children) return;
+      const separator = child => ['span', 'br'].includes(child.tagName) || child.type === 'text'
+        ? /^[\s|·•]*$/.test(textContent(child)) && !hasOtherContent(child, null) : false;
+      let afterLink = false;
+      const kept = [];
+      for (const child of node.children) {
+        if (drop.has(child)) { afterLink = true; continue; }
+        if (afterLink && separator(child)) continue;
+        afterLink = false;
+        prune(child);
+        kept.push(child);
+      }
+      if (afterLink) while (kept.length && separator(kept[kept.length - 1])) kept.pop();
+      node.children = kept;
+    };
+    prune(tree);
+    if (first) onWebVersion?.(first);
+    for (const [kind, url] of actions) onSubscription?.(kind, url);
   };
 }
 
@@ -857,9 +991,10 @@ export function demoteOverlongHeadings(maxLength = defaultPolicy.headingMaxLengt
  *
  * Run AFTER sanitize.
  * @param {import('./policy.js').DistillPolicy} [policy]
+ * @param {'default' | 'email'} [profile]
  * @returns {() => (tree: any) => void}
  */
-export function filterClassNames(policy = defaultPolicy) {
+export function filterClassNames(policy = defaultPolicy, profile = 'default') {
   return () => (tree) => {
     const allowedNameList = (policy.allowedClassNames || [])
       .map((s) => (s || '').trim().toLowerCase()).filter(Boolean);
@@ -867,60 +1002,42 @@ export function filterClassNames(policy = defaultPolicy) {
     const allowedPrefixes = (policy.allowedClassPrefixes || [])
       .map((s) => (s || '').trim().toLowerCase()).filter(Boolean);
     const expandHyphen = !!policy.expandHyphenVariants;
-    const heroPatterns = policy.heroFontSizePatterns || [];
-    const kickerPatterns = policy.kickerClassPatterns || [];
+    const aliases = [['hero', policy.heroFontSizePatterns || []], ['kicker', policy.kickerClassPatterns || []]];
 
+    const email = profile === 'email';
+    const attribute = email ? 'dataMailRole' : 'className';
+    const tokensFor = (name) => {
+      const lower = name.toLowerCase();
+      // Mail has already harvested aliases before losing the source attributes.
+      if (email) return Object.hasOwn(emailClassRules, lower) ? [lower] : [];
+      const alias = matchClass(lower, aliases);
+      if (alias) return [alias];
+      const tokens = allowedNames.has(lower) ? [lower] : [];
+      if (expandHyphen) {
+        for (const base of allowedNameList) if (lower.startsWith(base + '-')) tokens.push(base);
+      }
+      if (!tokens.length) {
+        for (const token of allowedNameList) if (lower.includes(token)) tokens.push(token);
+      }
+      if (!tokens.length && allowedPrefixes.some(prefix => lower.startsWith(prefix))) tokens.push(name);
+      return tokens;
+    };
     const visit = (node, inherited = new Set()) => {
       if (!node) return;
       let nextAncestors = inherited;
-      if (node.type === 'element') {
-        const props = node.properties || {};
-        let classes = props.className;
-        if (classes) {
-          if (typeof classes === 'string') classes = classes.split(/\s+/g);
-          if (Array.isArray(classes)) {
-            const kept = new Set();
-            for (const cls of classes) {
-              const c = String(cls || '').trim();
-              if (!c) continue;
-              const lower = c.toLowerCase();
-
-              if (heroPatterns.some((re) => re.test(lower))) { kept.add('hero'); continue; }
-              if (kickerPatterns.some((re) => re.test(lower))) { kept.add('kicker'); continue; }
-
-              const matchedTokens = new Set();
-              if (allowedNames.has(lower)) matchedTokens.add(lower);
-              if (expandHyphen) {
-                for (const base of allowedNameList) {
-                  if (base && lower.startsWith(base + '-')) matchedTokens.add(base);
-                }
-              }
-              if (matchedTokens.size === 0) {
-                for (const token of allowedNameList) {
-                  if (token && lower.includes(token)) matchedTokens.add(token);
-                }
-              }
-
-              if (matchedTokens.size > 0) { matchedTokens.forEach((t) => kept.add(t)); continue; }
-
-              for (const p of allowedPrefixes) {
-                if (lower.startsWith(p)) { kept.add(c); break; }
-              }
-            }
-
-            if (kept.size > 0 && inherited.size > 0) {
-              for (const val of Array.from(kept)) if (inherited.has(val)) kept.delete(val);
-            }
-
-            if (kept.size > 0) {
-              node.properties.className = Array.from(kept);
-              nextAncestors = new Set([...inherited, ...kept]);
-            } else {
-              delete node.properties.className;
-              if (Object.keys(node.properties).length === 0) node.properties = {};
-            }
+      const props = node.properties;
+      if (node.type === 'element' && props?.[attribute]) {
+        const classes = email ? [props.dataMailRole] : toClassList(props);
+        const kept = new Set();
+        for (const cls of classes) {
+          for (const token of tokensFor(String(cls || '').trim())) {
+            if (!inherited.has(token)) kept.add(token);
           }
         }
+        if (kept.size) {
+          props[attribute] = email ? [...kept][0] : [...kept];
+          nextAncestors = new Set([...inherited, ...kept]);
+        } else delete props[attribute];
       }
       for (const child of node.children || []) visit(child, nextAncestors);
     };

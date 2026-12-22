@@ -118,6 +118,17 @@ export const defaultLinkParams = [
  */
 export const defaultStrippedTags = ['script', 'style', 'iframe', 'noscript'];
 
+// Specific actions precede structural roles. Only canonical values leave the cleaner.
+export const emailClassRules = {
+  preheader: [/(?:^|-)pre-?header(?:$|-)|(?:^|-)preview-?text(?:$|-)/],
+  unsubscribe: [/(?:^|-)(?:unsub(?:scribe)?|opt-?out|abbestellen|abmelden)(?:$|-)/],
+  subscribe: [/(?:^|-)(?:subscribe|sign-?up|opt-?in|abonnieren)(?:$|-)/],
+  webversion: [/(?:^|-)(?:view-?(?:in-?)?browser|browser-?view|view-?online|web-?(?:view|version)|mirror-?link|online-?version)(?:$|-)/],
+  social: [/(?:^|-)(?:social(?:-?(?:icons?|links?|media))?|share-?buttons?)(?:$|-)/],
+  footer: [/(?:^|-)footer(?:$|-)/],
+  banner: [/(?:^|-)(?:hero-?image|banner)(?:$|-)/],
+};
+
 const contentTagNames = [
   'html', 'head', 'body',
   'article', 'section', 'header', 'footer', 'nav', 'main', 'aside',
@@ -183,7 +194,7 @@ export function buildEmailSanitizeSchema(overrides = {}) {
       colgroup: ['span'],
       col: ['span'],
       time: ['dateTime'],
-      '*': [],
+      '*': [['dataMailRole', ...Object.keys(emailClassRules)]],
     },
     protocols: {
       href: [...safeUrlProtocols],

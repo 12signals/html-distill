@@ -77,6 +77,12 @@ await cleanHtml(rawHtml, {
 });
 ```
 
+The email profile shares parsing, sanitization and semantic normalization
+with the web profile. Use `emailRoleForAttributes` before stripping source
+classes and IDs. Persist only the resulting `data-mail-role` hint.
+`onWebVersion` and `onSubscription` move matching links out of the fragment.
+Neither callback follows a link.
+
 The email profile returns an HTML fragment. It removes styling, preheaders and
 hidden content; converts presentation/layout tables to blocks; preserves data
 tables, semantic inline markup, link metadata and image references; and keeps
